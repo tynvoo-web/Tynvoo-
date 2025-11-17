@@ -1,0 +1,263 @@
+/* Tynvoo - Backend (Node.js + Express + SQLite) - Demo
+
+Authentication (email/password) with bcrypt + JWT
+
+Admin role support (is_admin boolean)
+
+Products endpoints: list, create (with owner), delete (owner or admin), get by id
+
+File upload for images using multer (stores files in ./uploads)
+
+
+SECURITY / PRODUCTION NOTES (read before deploying):
+
+Set JWT_SECRET and other secrets as environment variables (do NOT hardcode).
+
+Use HTTPS and reverse proxy (nginx) in front of Node app.
+
+Use a proper cloud storage for images (S3/GCS) and serve via CDN.
+
+Use rate-limiting, input validation, and parameterized queries (we use sqlite parameterization).
+
+Hash passwords with bcrypt and set proper salt rounds.
+
+Limit file upload size and validate mime types.
+
+Move admin creation to a secure server-side step (or seed via env var) and protect admin endpoints further.
+
+
+------ Files in this backend package ------
+
+package.json
+
+server.js
+
+db/init_db.sql (for reference)
+
+.env.example
+
+README.md
+
+
+--- package.json --- { "name": "tynvoo-backend-sqlite", "version": "0.1.0", "main": "server.js", "scripts": { "start": "node server.js", "dev": "nodemon server.js" }, "dependencies": { "express": "^4.18.2", "bcrypt": "^5.1.0", "jsonwebtoken": "^9.0.0", "sqlite3": "^5.1.6", "multer": "^1.4.5-lts.1", "cors": "^2.8.5", "body-parser": "^1.20.2", "helmet": "^6.0.0", "express-rate-limit": "^6.7.0" } }
+
+--- .env.example --- PORT=4000 JWT_SECRET=replace_with_secure_random_string JWT_EXPIRES_IN=7d BCRYPT_SALT_ROUNDS=10 ADMIN_EMAIL=admin@tynvoo.local ADMIN_PASSWORD=change_this_securely
+
+--- db/init_db.sql --- -- Run once to create tables (demo uses programmatic creation too) CREATE TABLE users ( id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, is_admin INTEGER DEFAULT 0, created_at INTEGER DEFAULT (strftime('%s','now')) );
+
+CREATE TABLE products ( id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT, price TEXT, category TEXT, location TEXT, images TEXT, -- JSON array of image filenames or URLs owner_id INTEGER, owner_email TEXT, created_at INTEGER DEFAULT (strftime('%s','now')), FOREIGN KEY(owner_id) REFERENCES users(id) );
+
+--- server.js --- const express = require('express'); const fs = require('fs'); const path = require('path'); const bcrypt = require('bcrypt'); const jwt = require('jsonwebtoken'); const sqlite3 = require('sqlite3').verbose(); const multer = require('multer'); const cors = require('cors'); const helmet = require('helmet'); const rateLimit = require('express-rate-limit');
+
+require('dotenv').config();
+
+const PORT = process.env.PORT || 4000; const JWT_SECRET = process.env.JWT_SECRET || 'dev_jwt_secret_change_me'; const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d'; const BCRYPT_SALT_ROUNDS = parseInt(process.env.BCRYPT_SALT_ROUNDS || '10', 10);
+
+// Storage setup for uploads const uploadDir = path.join(__dirname, 'uploads'); if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir); const storage = multer.diskStorage({ destination: function (req, file, cb) { cb(null, uploadDir); }, filename: function (req, file, cb) { const unique = Date.now() + '-' + Math.round(Math.random()1e9); const ext = path.extname(file.originalname); cb(null, unique + ext); } }); const upload = multer({ storage, limits: { fileSize: 51024*1024 } }); // limit 5MB per file
+
+const app = express(); app.use(cors()); app.use(helmet()); app.use(express.json({ limit: '2mb' })); app.use(express.urlencoded({ extended: true })); app.use('/uploads', express.static(uploadDir));
+
+// Basic rate limiter const limiter = rateLimit({ windowMs: 60*1000, max: 120 }); app.use(limiter);
+
+// Initialize SQLite DB (file: tynvoo.db) const DB_FILE = path.join(__dirname, 'tynvoo.db'); const db = new sqlite3.Database(DB_FILE);
+
+// Create tables if not exist db.serialize(() => { db.run(CREATE TABLE IF NOT EXISTS users ( id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, is_admin INTEGER DEFAULT 0, created_at INTEGER DEFAULT (strftime('%s','now')) ));
+
+db.run(CREATE TABLE IF NOT EXISTS products ( id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT, price TEXT, category TEXT, location TEXT, images TEXT, owner_id INTEGER, owner_email TEXT, created_at INTEGER DEFAULT (strftime('%s','now')) ));
+
+// Seed admin user if ADMIN_EMAIL and ADMIN_PASSWORD provided const adminEmail = process.env.ADMIN_EMAIL; const adminPw = process.env.ADMIN_PASSWORD; if (adminEmail && adminPw) { db.get('SELECT id FROM users WHERE email = ?', [adminEmail], (err, row) => { if (!row) { const hash = bcrypt.hashSync(adminPw, BCRYPT_SALT_ROUNDS); db.run('INSERT INTO users (email,password_hash,is_admin) VALUES (?,?,1)', [adminEmail, hash]); console.log('Seeded admin user:', adminEmail); } }); } });
+
+// Helpers function signToken(user) { return jwt.sign({ id: user.id, email: user.email, is_admin: !!user.is_admin }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN }); }
+
+function authMiddleware(req, res, next) { const auth = req.headers['authorization']; if (!auth) return res.status(401).json({ error: 'missing auth' }); const parts = auth.split(' '); if (parts.length !== 2) return res.status(401).json({ error: 'invalid auth' }); const token = parts[1]; try { const decoded = jwt.verify(token, JWT_SECRET); req.user = decoded; next(); } catch (e) { return res.status(401).json({ error: 'invalid token' }); } }
+
+// Routes app.get('/api/ping', (req, res) => res.json({ pong: true }));
+
+// Auth: register app.post('/api/auth/register', async (req, res) => { const { email, password } = req.body || {}; if (!email || !password) return res.status(400).json({ error: 'email & password required' }); const hash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS); db.run('INSERT INTO users (email,password_hash) VALUES (?,?)', [email, hash], function(err) { if (err) return res.status(400).json({ error: err.message }); const user = { id: this.lastID, email }; const token = signToken(user); res.json({ token, user }); }); });
+
+// Auth: login app.post('/api/auth/login', (req, res) => { const { email, password } = req.body || {}; if (!email || !password) return res.status(400).json({ error: 'email & password required' }); db.get('SELECT * FROM users WHERE email = ?', [email], async (err, row) => { if (err || !row) return res.status(401).json({ error: 'invalid credentials' }); const ok = await bcrypt.compare(password, row.password_hash); if (!ok) return res.status(401).json({ error: 'invalid credentials' }); const token = signToken(row); res.json({ token, user: { id: row.id, email: row.email, is_admin: !!row.is_admin } }); }); });
+
+// Products: list app.get('/api/products', (req, res) => { db.all('SELECT * FROM products ORDER BY created_at DESC LIMIT 100', [], (err, rows) => { if (err) return res.status(500).json({ error: err.message }); // parse images JSON rows = rows.map(r => ({ ...r, images: r.images ? JSON.parse(r.images) : [] })); res.json(rows); }); });
+
+// Products: get by id app.get('/api/products/:id', (req, res) => { const id = req.params.id; db.get('SELECT * FROM products WHERE id = ?', [id], (err, row) => { if (err || !row) return res.status(404).json({ error: 'not found' }); row.images = row.images ? JSON.parse(row.images) : []; res.json(row); }); });
+
+// Products: create (multipart for images) app.post('/api/products', upload.array('images', 6), (req, res) => { // Accept both JSON body or multipart form-data const body = req.body || {}; const title = body.title; if (!title) return res.status(400).json({ error: 'title required' }); const description = body.description || ''; const price = body.price || ''; const category = body.category || ''; const location = body.location || ''; const owner_email = body.owner_email || null;
+
+// collect uploaded file names const images = (req.files || []).map(f => '/uploads/' + f.filename);
+
+const imagesJson = JSON.stringify(images); db.run('INSERT INTO products (title,description,price,category,location,images,owner_email) VALUES (?,?,?,?,?,?,?)', [title,description,price,category,location,imagesJson,owner_email], function(err){ if (err) return res.status(500).json({ error: err.message }); const id = this.lastID; db.get('SELECT * FROM products WHERE id = ?', [id], (e, row) => { row.images = row.images ? JSON.parse(row.images) : []; res.status(201).json(row); }); }); });
+
+// Products: delete (owner or admin) app.delete('/api/products/:id', authMiddleware, (req, res) => { const id = req.params.id; const user = req.user; db.get('SELECT * FROM products WHERE id = ?', [id], (err, row) => { if (err || !row) return res.status(404).json({ error: 'not found' }); // allow if admin or owner_email matches if (user.is_admin || (row.owner_email && row.owner_email === user.email)) { db.run('DELETE FROM products WHERE id = ?', [id], function(err2){ if (err2) return res.status(500).json({ error: err2.message }); res.json({ ok: true }); }); } else { res.status(403).json({ error: 'forbidden' }); } }); });
+
+// Admin: simple login route (alternative to /auth/login) - returns token if pw matches ADMIN_PASSWORD app.post('/api/admin/login', (req, res) => { const { password } = req.body || {}; const adminPw = process.env.ADMIN_PASSWORD; const adminEmail = process.env.ADMIN_EMAIL; if (!adminPw || !adminEmail) return res.status(500).json({ error: 'admin not configured' }); if (password === adminPw) { // return a token for the configured admin db.get('SELECT * FROM users WHERE email = ?', [adminEmail], (err, row) => { if (!row) return res.status(500).json({ error: 'admin user not found' }); const token = signToken(row); res.json({ token }); }); } else { res.status(401).json({ error: 'unauthorized' }); } });
+
+app.listen(PORT, () => console.log('Tynvoo backend running on port', PORT));
+
+--- README.md --- Tynvoo Backend (Node + Express + SQLite) - Demo
+
+Quickstart:
+
+1. Copy .env.example to .env and fill secrets.
+
+
+2. Install dependencies: npm install
+
+
+3. Start server: npm start (or npm run dev with nodemon)
+
+
+4. Server runs on the port in .env (default 4000).
+
+
+
+Endpoints:
+
+POST /api/auth/register { email, password } -> { token, user }
+
+POST /api/auth/login { email, password } -> { token, user }
+
+GET /api/products -> list products
+
+GET /api/products/:id -> get product
+
+POST /api/products (multipart/form-data) -> create product (fields: title, price, category, description, location, owner_email; images files)
+
+DELETE /api/products/:id (requires Authorization: Bearer <token>) -> delete if owner or admin
+
+
+Contact: tynvoo@gmail.com Colors: purple / gray / white / black
+
+*/
+// Tynvoo Frontend Skeleton
+// This is a complete starting React structure with routing, layout, pages, components, and theme.
+
+import React from "react";
+import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
+import Home from "./src/pages/Home";
+import AddProduct from "./src/pages/AddProduct";
+import ProductPage from "./src/pages/ProductPage";
+import Login from "./src/pages/Login";
+import Register from "./src/pages/Register";
+import Header from "./src/components/Header";
+import Footer from "./src/components/Footer";
+import "./src/styles/global.css";
+
+export default function App() {
+  return (
+    <Router>
+      <div className="min-h-screen flex flex-col bg-gray-50 text-gray-900">
+        <Header />
+        <main className="flex-1">
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/add" element={<AddProduct />} />
+            <Route path="/product/:id" element={<ProductPage />} />
+            <Route path="/login" element={<Login />} />
+            <Route path="/register" element={<Register />} />
+          </Routes>
+        </main>
+        <Footer />
+      </div>
+    </Router>
+  );
+}
+
+// ===== Example Component Structure Below ===== //
+
+// src/components/Header.jsx
+export function Header() {
+  return (
+    <header className="w-full p-4 bg-white shadow flex justify-between items-center">
+      <div className="text-2xl font-bold text-purple-600">Tynvoo</div>
+      <nav className="flex gap-6 text-gray-700">
+        <a href="/">Home</a>
+        <a href="/add">Add Product</a>
+        <a href="/login">Login</a>
+      </nav>
+    </header>
+  );
+}
+
+// src/components/Footer.jsx
+export function Footer() {
+  return (
+    <footer className="w-full p-4 bg-gray-200 text-center text-gray-700 mt-6">
+      © 2025 Tynvoo — All rights reserved.
+    </footer>
+  );
+}
+
+// src/pages/Home.jsx
+export function Home() {
+  return (
+    <div className="p-6">
+      <h1 className="text-4xl font-bold text-purple-600 mb-4">Welcome to Tynvoo</h1>
+      <p className="text-lg text-gray-700 mb-6">Explore products from users around you.</p>
+    </div>
+  );
+}
+
+// src/pages/AddProduct.jsx
+export function AddProduct() {
+  return (
+    <div className="p-6 max-w-xl mx-auto">
+      <h1 className="text-3xl font-bold text-purple-600 mb-4">Add a Product</h1>
+      <form className="flex flex-col gap-4">
+        <input type="text" placeholder="Product Title" className="p-3 border rounded" />
+        <textarea placeholder="Description" className="p-3 border rounded"></textarea>
+        <input type="number" placeholder="Price" className="p-3 border rounded" />
+        <select className="p-3 border rounded">
+          <option>Gaming</option>
+          <option>Home Equipments</option>
+          <option>Electronics</option>
+        </select>
+        <button className="p-3 bg-purple-600 text-white rounded">Publish</button>
+      </form>
+    </div>
+  );
+}
+
+// src/pages/ProductPage.jsx
+export function ProductPage() {
+  return (
+    <div className="p-6">
+      <h1 className="text-3xl font-bold text-purple-600">Product Details</h1>
+      <p className="text-gray-700 mt-4">Full product info goes here...</p>
+    </div>
+  );
+}
+
+// src/pages/Login.jsx
+export function Login() {
+  return (
+    <div className="p-6 max-w-md mx-auto">
+      <h1 className="text-3xl font-bold text-purple-600 mb-4">Login</h1>
+      <form className="flex flex-col gap-4">
+        <input type="email" placeholder="Email" className="p-3 border rounded" />
+        <input type="password" placeholder="Password" className="p-3 border rounded" />
+        <button className="p-3 bg-purple-600 text-white rounded">Login</button>
+      </form>
+    </div>
+  );
+}
+
+// src/pages/Register.jsx
+export function Register() {
+  return (
+    <div className="p-6 max-w-md mx-auto">
+      <h1 className="text-3xl font-bold text-purple-600 mb-4">Register</h1>
+      <form className="flex flex-col gap-4">
+        <input type="email" placeholder="Email" className="p-3 border rounded" />
+        <input type="password" placeholder="Password" className="p-3 border rounded" />
+        <button className="p-3 bg-purple-600 text-white rounded">Create Account</button>
+      </form>
+    </div>
+  );
+}
+
+// src/styles/global.css
+/* Global styling */
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+}
